@@ -80,7 +80,7 @@ pub(crate) fn width_respecting_tabs(s: &str, tab_width: usize) -> usize {
 /// specify the number of spaces required to pad the part to reach the
 /// desired width.
 ///
-/// ```
+/// ```text
 /// split_string_by_width("fooba", 3) // vec![("foo", 0), ("ba", 1)]
 /// ```
 fn split_string_by_width(s: &str, max_width: usize, tab_width: usize) -> Vec<(&str, usize)> {
