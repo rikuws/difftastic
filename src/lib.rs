@@ -28,9 +28,9 @@
 //! # }
 //! ```
 
-// Keep these crate-level lints aligned with the binary crate. This library
-// compiles the same internal modules so the callable API can reuse the CLI's
-// implementation.
+// Keep these crate-level lints aligned with the original binary crate. This
+// library owns the internal modules so both the CLI and callable API use the
+// same implementation.
 #![allow(renamed_and_removed_lints)]
 #![allow(clippy::type_complexity)]
 #![allow(clippy::comparison_to_empty)]
@@ -41,12 +41,12 @@
 #![allow(clippy::manual_unwrap_or_default)]
 #![allow(clippy::implicit_saturating_sub)]
 #![allow(clippy::needless_as_bytes)]
-#![allow(dead_code)]
 #![warn(clippy::str_to_string)]
 #![warn(clippy::string_to_string)]
 #![warn(clippy::todo)]
 #![warn(clippy::dbg_macro)]
 
+mod cli;
 mod conflicts;
 mod constants;
 mod core;
@@ -190,11 +190,17 @@ impl fmt::Display for DifftasticError {
 
 impl std::error::Error for DifftasticError {}
 
+#[doc(hidden)]
+pub fn run_cli() {
+    cli::run_cli();
+}
+
 /// Diff two text buffers without spawning the `difft` binary.
 ///
 /// `old_path` and `new_path` are used only for display metadata and language
 /// detection; callers do not need to create temporary files. Returned line
-/// numbers and change columns are zero-based.
+/// numbers and change columns are zero-based. Like the CLI default, carriage
+/// returns are ignored before diffing.
 pub fn diff_texts(
     old_path: &str,
     old_text: &str,
@@ -214,12 +220,12 @@ pub fn diff_texts(
 
     let mut lhs_src = old_text.to_owned();
     let mut rhs_src = new_text.to_owned();
-    ensure_trailing_newline(&mut lhs_src);
-    ensure_trailing_newline(&mut rhs_src);
+    normalize_text_for_diff(&mut lhs_src);
+    normalize_text_for_diff(&mut rhs_src);
 
     let (overrides, fallback_override) = language_overrides(options.language_hint.as_deref());
-    let lhs_path = file_argument_for_text(old_path, &lhs_src, &rhs_src);
-    let rhs_path = file_argument_for_text(new_path, &rhs_src, &lhs_src);
+    let lhs_path = file_argument_for_text(old_path);
+    let rhs_path = file_argument_for_text(new_path);
 
     let mut display_options = DisplayOptions::default();
     display_options.num_context_lines = context_lines;
@@ -248,6 +254,8 @@ pub fn diff_texts(
         previous_path,
         fallback_override,
         options.context_lines,
+        lhs_path == FileArgument::DevNull,
+        rhs_path == FileArgument::DevNull,
     ))
 }
 
@@ -273,8 +281,13 @@ fn ensure_trailing_newline(src: &mut String) {
     }
 }
 
-fn file_argument_for_text(path: &str, this_src: &str, other_src: &str) -> FileArgument {
-    if this_src.is_empty() && !other_src.is_empty() {
+fn normalize_text_for_diff(src: &mut String) {
+    src.retain(|c| c != '\r');
+    ensure_trailing_newline(src);
+}
+
+fn file_argument_for_text(path: &str) -> FileArgument {
+    if path == "/dev/null" {
         FileArgument::DevNull
     } else {
         FileArgument::NamedPath(PathBuf::from(path))
@@ -309,8 +322,10 @@ fn diff_from_summary(
     previous_path: Option<String>,
     fallback_override: Option<String>,
     context_lines: usize,
+    lhs_is_dev_null: bool,
+    rhs_is_dev_null: bool,
 ) -> DifftasticDiff {
-    let status = status(summary);
+    let status = status(summary, lhs_is_dev_null, rhs_is_dev_null);
     let fallback = fallback(summary, fallback_override);
     let language = language(summary);
 
@@ -364,14 +379,14 @@ fn fallback(summary: &DiffResult, fallback_override: Option<String>) -> Option<D
     }
 }
 
-fn status(summary: &DiffResult) -> DifftasticStatus {
+fn status(summary: &DiffResult, lhs_is_dev_null: bool, rhs_is_dev_null: bool) -> DifftasticStatus {
     match (&summary.lhs_src, &summary.rhs_src) {
-        (FileContent::Text(lhs_src), FileContent::Text(rhs_src)) => {
+        (FileContent::Text(_), FileContent::Text(_)) => {
             if summary.has_byte_changes.is_none() || !summary.has_syntactic_changes {
                 DifftasticStatus::Unchanged
-            } else if lhs_src.is_empty() {
+            } else if lhs_is_dev_null {
                 DifftasticStatus::Created
-            } else if rhs_src.is_empty() {
+            } else if rhs_is_dev_null {
                 DifftasticStatus::Deleted
             } else {
                 DifftasticStatus::Changed
@@ -703,5 +718,62 @@ mod tests {
             Some("unsupported language hint: Definitely Not A Language")
         );
         assert_eq!(diff.status, DifftasticStatus::Changed);
+    }
+
+    #[test]
+    fn strips_carriage_returns_like_cli_default() {
+        let diff = diff_texts(
+            "src/lib.rs",
+            "fn value() -> i32 {\r\n    1\r\n}\r\n",
+            "src/lib.rs",
+            "fn value() -> i32 {\n    1\n}\n",
+            &options(),
+        )
+        .unwrap();
+
+        assert_eq!(diff.status, DifftasticStatus::Unchanged);
+        assert!(diff.chunks.is_empty());
+    }
+
+    #[test]
+    fn language_hint_applies_without_paths() {
+        let mut opts = options();
+        opts.language_hint = Some("Rust".to_owned());
+
+        let diff = diff_texts(
+            "",
+            "fn value() -> i32 {\n    1\n}\n",
+            "",
+            "fn value() -> i32 {\n    2\n}\n",
+            &opts,
+        )
+        .unwrap();
+
+        assert_eq!(diff.language.as_deref(), Some("Rust"));
+        assert!(diff.fallback.is_none());
+        assert_eq!(diff.status, DifftasticStatus::Changed);
+    }
+
+    #[test]
+    fn empty_file_modifications_are_not_create_or_delete() {
+        let created_from_path = diff_texts(
+            "src/lib.rs",
+            "",
+            "src/lib.rs",
+            "pub fn value() -> i32 {\n    1\n}\n",
+            &options(),
+        )
+        .unwrap();
+        assert_eq!(created_from_path.status, DifftasticStatus::Changed);
+
+        let deleted_from_path = diff_texts(
+            "src/lib.rs",
+            "pub fn value() -> i32 {\n    1\n}\n",
+            "src/lib.rs",
+            "",
+            &options(),
+        )
+        .unwrap();
+        assert_eq!(deleted_from_path.status, DifftasticStatus::Changed);
     }
 }

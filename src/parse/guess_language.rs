@@ -467,16 +467,15 @@ pub(crate) fn guess(
     src: &str,
     overrides: &[(LanguageOverride, Vec<glob::Pattern>)],
 ) -> Option<Language> {
-    if let Some(file_name) = path.file_name() {
-        let file_name = file_name.to_string_lossy();
-        for (lang_override, patterns) in overrides {
-            for pattern in patterns {
-                if pattern.matches(&file_name) {
-                    match lang_override {
-                        LanguageOverride::Language(lang) => return Some(*lang),
-                        LanguageOverride::PlainText => {
-                            return None;
-                        }
+    let file_name = path.file_name().unwrap_or_else(|| path.as_os_str());
+    let file_name = file_name.to_string_lossy();
+    for (lang_override, patterns) in overrides {
+        for pattern in patterns {
+            if pattern.matches(&file_name) {
+                match lang_override {
+                    LanguageOverride::Language(lang) => return Some(*lang),
+                    LanguageOverride::PlainText => {
+                        return None;
                     }
                 }
             }
