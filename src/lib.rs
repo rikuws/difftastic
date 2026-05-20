@@ -67,7 +67,7 @@ mod words;
 #[macro_use]
 extern crate log;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::PathBuf;
 
@@ -124,8 +124,35 @@ pub struct DifftasticDiff {
     /// Zero-based line alignment for the whole diff.
     pub aligned_lines: Vec<(Option<u32>, Option<u32>)>,
     pub chunks: Vec<DifftasticChunk>,
+    pub operations: Vec<DifftasticOperationSummary>,
     /// Present when difftastic used text diffing instead of a supported parser.
     pub fallback: Option<DifftasticFallback>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DifftasticOperationSummary {
+    pub kind: DifftasticOperationKind,
+    pub lhs_line_range: Option<DifftasticLineRange>,
+    pub rhs_line_range: Option<DifftasticLineRange>,
+    pub changed_line_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DifftasticOperationKind {
+    Created,
+    Deleted,
+    Modified,
+    MovedOrReordered,
+    ImportOnly,
+    FallbackText,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DifftasticLineRange {
+    /// Zero-based start line, inclusive.
+    pub start_line: u32,
+    /// Zero-based end line, inclusive.
+    pub end_line: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -314,18 +341,44 @@ fn diff_from_summary(
     let fallback = fallback(summary, fallback_override);
     let language = language(summary);
 
-    let (aligned_lines, chunks) = match (&summary.lhs_src, &summary.rhs_src) {
+    let (aligned_lines, chunks, lhs_src, rhs_src) = match (&summary.lhs_src, &summary.rhs_src) {
         (FileContent::Text(lhs_src), FileContent::Text(rhs_src)) => {
             if status == DifftasticStatus::Created {
-                one_sided_file_chunks(rhs_src, true)
+                let (aligned_lines, chunks) = one_sided_file_chunks(rhs_src, true);
+                (
+                    aligned_lines,
+                    chunks,
+                    Some(lhs_src.as_str()),
+                    Some(rhs_src.as_str()),
+                )
             } else if status == DifftasticStatus::Deleted {
-                one_sided_file_chunks(lhs_src, false)
+                let (aligned_lines, chunks) = one_sided_file_chunks(lhs_src, false);
+                (
+                    aligned_lines,
+                    chunks,
+                    Some(lhs_src.as_str()),
+                    Some(rhs_src.as_str()),
+                )
             } else {
-                changed_chunks(summary, lhs_src, rhs_src, context_lines)
+                let (aligned_lines, chunks) =
+                    changed_chunks(summary, lhs_src, rhs_src, context_lines);
+                (
+                    aligned_lines,
+                    chunks,
+                    Some(lhs_src.as_str()),
+                    Some(rhs_src.as_str()),
+                )
             }
         }
-        _ => (vec![], vec![]),
+        _ => (vec![], vec![], None, None),
     };
+    let operations = operation_summaries(
+        status,
+        fallback.as_ref(),
+        chunks.as_slice(),
+        lhs_src,
+        rhs_src,
+    );
 
     DifftasticDiff {
         path: summary.display_path.clone(),
@@ -334,6 +387,7 @@ fn diff_from_summary(
         status,
         aligned_lines,
         chunks,
+        operations,
         fallback,
     }
 }
@@ -500,6 +554,213 @@ fn one_sided_file_chunks(
     )
 }
 
+fn operation_summaries(
+    status: DifftasticStatus,
+    fallback: Option<&DifftasticFallback>,
+    chunks: &[DifftasticChunk],
+    lhs_src: Option<&str>,
+    rhs_src: Option<&str>,
+) -> Vec<DifftasticOperationSummary> {
+    if status == DifftasticStatus::Unchanged {
+        return Vec::new();
+    }
+
+    let mut operations = chunks
+        .iter()
+        .filter_map(|chunk| operation_summary_for_chunk(status, fallback, chunk, lhs_src, rhs_src))
+        .collect::<Vec<_>>();
+
+    if operations.is_empty() && fallback.is_some() {
+        operations.push(DifftasticOperationSummary {
+            kind: DifftasticOperationKind::FallbackText,
+            lhs_line_range: None,
+            rhs_line_range: None,
+            changed_line_count: 0,
+        });
+    }
+
+    operations
+}
+
+fn operation_summary_for_chunk(
+    status: DifftasticStatus,
+    fallback: Option<&DifftasticFallback>,
+    chunk: &DifftasticChunk,
+    lhs_src: Option<&str>,
+    rhs_src: Option<&str>,
+) -> Option<DifftasticOperationSummary> {
+    let lhs_line_range = line_range_for_chunk(chunk, false);
+    let rhs_line_range = line_range_for_chunk(chunk, true);
+    let changed_line_count = changed_line_count(chunk);
+    if changed_line_count == 0 && lhs_line_range.is_none() && rhs_line_range.is_none() {
+        return None;
+    }
+
+    let kind = match status {
+        DifftasticStatus::Unchanged => return None,
+        DifftasticStatus::Created => DifftasticOperationKind::Created,
+        DifftasticStatus::Deleted => DifftasticOperationKind::Deleted,
+        DifftasticStatus::Changed if fallback.is_some() => DifftasticOperationKind::FallbackText,
+        DifftasticStatus::Changed if chunk_is_import_only(chunk, lhs_src, rhs_src) => {
+            DifftasticOperationKind::ImportOnly
+        }
+        DifftasticStatus::Changed if chunk_is_moved_or_reordered(chunk) => {
+            DifftasticOperationKind::MovedOrReordered
+        }
+        DifftasticStatus::Changed => DifftasticOperationKind::Modified,
+    };
+
+    Some(DifftasticOperationSummary {
+        kind,
+        lhs_line_range,
+        rhs_line_range,
+        changed_line_count,
+    })
+}
+
+fn line_range_for_chunk(chunk: &DifftasticChunk, rhs: bool) -> Option<DifftasticLineRange> {
+    let numbers = chunk
+        .lines
+        .iter()
+        .filter_map(|line| {
+            let side = if rhs {
+                line.rhs.as_ref()
+            } else {
+                line.lhs.as_ref()
+            }?;
+            side_line_is_changed(side).then_some(side.line_number)
+        })
+        .collect::<Vec<_>>();
+    Some(DifftasticLineRange {
+        start_line: numbers.iter().min().copied()?,
+        end_line: numbers.iter().max().copied()?,
+    })
+}
+
+fn changed_line_count(chunk: &DifftasticChunk) -> usize {
+    let mut lines = BTreeSet::<(&'static str, u32)>::new();
+    for line in &chunk.lines {
+        if let Some(side) = line.lhs.as_ref().filter(|side| side_line_is_changed(side)) {
+            lines.insert(("lhs", side.line_number));
+        }
+        if let Some(side) = line.rhs.as_ref().filter(|side| side_line_is_changed(side)) {
+            lines.insert(("rhs", side.line_number));
+        }
+    }
+    lines.len()
+}
+
+fn side_line_is_changed(side: &DifftasticSide) -> bool {
+    !side.changes.is_empty()
+}
+
+fn chunk_is_import_only(
+    chunk: &DifftasticChunk,
+    lhs_src: Option<&str>,
+    rhs_src: Option<&str>,
+) -> bool {
+    let lhs_lines = lhs_src.map(source_lines_without_final_terminator);
+    let rhs_lines = rhs_src.map(source_lines_without_final_terminator);
+    let changed_texts =
+        chunk_import_candidate_lines(chunk, lhs_lines.as_deref(), rhs_lines.as_deref());
+    !changed_texts.is_empty() && changed_texts.iter().all(|text| is_import_like_line(text))
+}
+
+fn is_import_like_line(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed.starts_with("use ")
+        || trimmed.starts_with("import ")
+        || trimmed.starts_with("export ")
+        || trimmed.starts_with("from ")
+        || trimmed.starts_with("#include ")
+        || trimmed.starts_with("require(")
+        || trimmed.starts_with("using ")
+}
+
+fn chunk_import_candidate_lines<'a>(
+    chunk: &'a DifftasticChunk,
+    lhs_lines: Option<&'a [&'a str]>,
+    rhs_lines: Option<&'a [&'a str]>,
+) -> Vec<&'a str> {
+    let mut lines = Vec::new();
+    for line in &chunk.lines {
+        if let Some(side) = line.lhs.as_ref().filter(|side| side_line_is_changed(side)) {
+            lines.push(
+                lhs_lines
+                    .and_then(|source_lines| source_lines.get(side.line_number as usize).copied())
+                    .unwrap_or_else(|| side_first_changed_text(side)),
+            );
+        }
+        if let Some(side) = line.rhs.as_ref().filter(|side| side_line_is_changed(side)) {
+            lines.push(
+                rhs_lines
+                    .and_then(|source_lines| source_lines.get(side.line_number as usize).copied())
+                    .unwrap_or_else(|| side_first_changed_text(side)),
+            );
+        }
+    }
+    lines
+        .into_iter()
+        .filter(|line| !line.trim().is_empty())
+        .collect()
+}
+
+fn side_first_changed_text(side: &DifftasticSide) -> &str {
+    side.changes
+        .first()
+        .map(|change| change.content.as_str())
+        .unwrap_or("")
+}
+
+fn chunk_is_moved_or_reordered(chunk: &DifftasticChunk) -> bool {
+    let shifted_pairs = chunk
+        .lines
+        .iter()
+        .filter_map(|line| Some((line.lhs.as_ref()?, line.rhs.as_ref()?)))
+        .filter(|(lhs, rhs)| {
+            side_line_is_changed(lhs)
+                && side_line_is_changed(rhs)
+                && lhs.line_number.abs_diff(rhs.line_number) > 1
+        })
+        .count();
+
+    if shifted_pairs >= 2 {
+        return true;
+    }
+
+    let lhs_text = changed_text_fingerprint(chunk, false);
+    let rhs_text = changed_text_fingerprint(chunk, true);
+    !lhs_text.is_empty()
+        && lhs_text == rhs_text
+        && line_range_for_chunk(chunk, false) != line_range_for_chunk(chunk, true)
+}
+
+fn changed_text_fingerprint(chunk: &DifftasticChunk, rhs: bool) -> Vec<String> {
+    let mut text = chunk
+        .lines
+        .iter()
+        .filter_map(|line| {
+            if rhs {
+                line.rhs.as_ref()
+            } else {
+                line.lhs.as_ref()
+            }
+        })
+        .filter(|side| side_line_is_changed(side))
+        .map(|side| {
+            side.changes
+                .iter()
+                .map(|change| change.content.trim())
+                .filter(|content| !content.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .filter(|content| !content.is_empty())
+        .collect::<Vec<_>>();
+    text.sort();
+    text
+}
+
 fn source_lines_without_final_terminator(src: &str) -> Vec<&str> {
     let mut lines = src.split('\n').collect::<Vec<&str>>();
     if src.ends_with('\n') {
@@ -596,6 +857,10 @@ mod tests {
         assert_eq!(diff.language.as_deref(), Some("Rust"));
         assert!(diff.fallback.is_none());
         assert!(diff
+            .operations
+            .iter()
+            .any(|operation| operation.kind == DifftasticOperationKind::Modified));
+        assert!(diff
             .chunks
             .iter()
             .flat_map(|chunk| &chunk.lines)
@@ -619,6 +884,10 @@ mod tests {
         assert_eq!(diff.status, DifftasticStatus::Created);
         assert_eq!(diff.previous_path, None);
         assert!(diff
+            .operations
+            .iter()
+            .all(|operation| operation.kind == DifftasticOperationKind::Created));
+        assert!(diff
             .chunks
             .iter()
             .flat_map(|chunk| &chunk.lines)
@@ -638,6 +907,10 @@ mod tests {
 
         assert_eq!(diff.status, DifftasticStatus::Deleted);
         assert_eq!(diff.path, "src/lib.rs");
+        assert!(diff
+            .operations
+            .iter()
+            .all(|operation| operation.kind == DifftasticOperationKind::Deleted));
         assert!(diff
             .chunks
             .iter()
@@ -660,6 +933,7 @@ mod tests {
         assert_eq!(diff.language.as_deref(), Some("Rust"));
         assert!(diff.chunks.is_empty());
         assert!(diff.aligned_lines.is_empty());
+        assert!(diff.operations.is_empty());
     }
 
     #[test]
@@ -703,5 +977,35 @@ mod tests {
             Some("unsupported language hint: Definitely Not A Language")
         );
         assert_eq!(diff.status, DifftasticStatus::Changed);
+    }
+
+    #[test]
+    fn import_only_change_is_classified() {
+        let diff = diff_texts(
+            "src/lib.rs",
+            "use std::fmt;\n\nfn value() -> i32 {\n    1\n}\n",
+            "src/lib.rs",
+            "use std::cmp;\nuse std::fmt;\n\nfn value() -> i32 {\n    1\n}\n",
+            &options(),
+        )
+        .unwrap();
+
+        assert!(diff
+            .operations
+            .iter()
+            .any(|operation| operation.kind == DifftasticOperationKind::ImportOnly));
+    }
+
+    #[test]
+    fn fallback_operation_is_reported_for_unsupported_text() {
+        let mut opts = options();
+        opts.language_hint = Some("Definitely Not A Language".to_owned());
+
+        let diff = diff_texts("a.unknown", "alpha\n", "a.unknown", "beta\n", &opts).unwrap();
+
+        assert!(diff
+            .operations
+            .iter()
+            .any(|operation| operation.kind == DifftasticOperationKind::FallbackText));
     }
 }
